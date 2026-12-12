@@ -140,7 +140,9 @@ class GPT(nn.Module):
         x = self.transformer.ln_f(x)
         logits = self.lm_head(x)  # (B, T, vocab_size)
         loss = None
-        return logits
+        if targets is not None:
+            loss = F.cross_entropy(logits.view(-1, logits.size(-1)), targets.view(-1))
+        return logits, loss
 
     @classmethod
     def from_pretrained(cls, model_type):
@@ -210,9 +212,24 @@ class GPT(nn.Module):
 n_return_sequences = 5
 max_new_tokens = 100
 
-model = GPT.from_pretrained("gpt2")
-model.eval()  # disable dropout for evaluation
+
+enc = tiktoken.get_encoding("gpt2")
+with open('tiny_shakespeare.txt', 'r') as f:
+    data = f.read()
+text = data[:1000]  # take the first 1000 characters of the text
+tokens = enc.encode(text)
+B,T = 4,32
+buf = torch.tensor(tokens[:B*T + 1], device="mps")
+x = buf[:-1].view(B,T)  # shape (B, T)
+y = buf[1:].view(B,T)  # shape (B, T)
+
+model = GPT(GPTConfig())
 model.to("mps")  # move to GPU macbook m5
+logits , loss = model(x, y)
+
+print("logits shape:", logits.shape)  # should be (B, T, vocab_size)
+print("loss:", loss.item())
+import sys;sys.exit(0)
 
 enc = tiktoken.get_encoding("gpt2")
 tokens = enc.encode("The quick brown fox jumps over the lazy dog")
