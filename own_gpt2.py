@@ -1,5 +1,6 @@
 import math
 from dataclasses import dataclass
+import time
 
 import tiktoken
 import torch
@@ -240,31 +241,28 @@ class DataLoaderLite:
         if self.current_position + (B * T + 1) > len(self.tokens):
             self.current_position = 0
         return x, y
-enc = tiktoken.get_encoding("gpt2")
-with open('tiny_shakespeare.txt', 'r') as f:
-    data = f.read()
-text = data[:1000]  # take the first 1000 characters of the text
-tokens = enc.encode(text)
-B,T = 4,32
-buf = torch.tensor(tokens[:B*T + 1])
-buf = buf.to("mps")  # move to GPU macbook m5
-x = buf[:-1].view(B,T)  # shape (B, T)
-y = buf[1:].view(B,T)  # shape (B, T)
 
+
+B, T = 2, 1024
+train_loader = DataLoaderLite(B, T)
+
+torch.set_float32_matmul_precision('high')
 model = GPT(GPTConfig())
 model.to("mps")  # move to GPU macbook m5
-logits , loss = model(x, y)
 
-train_loader = DataLoaderLite(B, T)
 optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
 for i in range(50):
+    t0 = time.time()
+    
     x, y = train_loader.next_batch()
     x,y = x.to("mps"), y.to("mps")  # move to GPU macbook m5
-    logits, loss = model(x, y)
+    with torch.autocast("mps", dtype=torch.bfloat16):
+        logits, loss = model(x, y)
     optimizer.zero_grad()
     loss.backward()
     optimizer.step()
-    print(f"step {i}: loss {loss.item():.4f}")
+    t1 = time.time()
+    print(f"step {i}: loss {loss.item():.4f} , dt: {t1 - t0:.2f}s")
     
 import sys;sys.exit(0)
 
