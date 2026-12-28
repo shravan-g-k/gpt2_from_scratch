@@ -49,10 +49,12 @@ class CausalSelfAttention(nn.Module):
         q = q.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)  # (B, nh, T, hs)
         v = v.view(B, T, self.n_head, C // self.n_head).transpose(1, 2)  # (B, nh, T, hs)
         # attention (materializes the large (T,T) matrix for all the queries and keys)
-        att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
-        att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float("-inf"))
-        att = F.softmax(att, dim=-1)
-        y = att @ v  # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
+        # att = (q @ k.transpose(-2, -1)) * (1.0 / math.sqrt(k.size(-1)))
+        # att = att.masked_fill(self.bias[:, :, :T, :T] == 0, float("-inf"))
+        # att = F.softmax(att, dim=-1)
+        # y = att @ v  # (B, nh, T, T) x (B, nh, T, hs) -> (B, nh, T, hs)
+
+        y = F.scaled_dot_product_attention(q,k,v,is_causal=True)
         y = y.transpose(1, 2).contiguous().view(B, T, C)  # re-assemble all head outputs side by side
         # output projection
         y = self.c_proj(y)
@@ -247,11 +249,31 @@ B, T = 2, 1024
 train_loader = DataLoaderLite(B, T)
 
 torch.set_float32_matmul_precision('high')
-model = GPT(GPTConfig())
+model = GPT(GPTConfig(vocab_size=50304))
 model.to("mps")  # move to GPU macbook m5
 
-optimizer = torch.optim.AdamW(model.parameters(), lr=3e-4)
-for i in range(50):
+
+max_lr = 3e-4
+min_lr = max_lr * 0.1
+warmup_steps = 10
+max_steps = 50
+
+
+def get_lr(step):
+    if step < warmup_steps:
+        return max_lr * (step + 1) / warmup_steps
+    if step > max_steps:
+        return min_lr
+
+    decay_ratio = (step - warmup_steps) / (max_steps - warmup_steps)
+    assert 0 <= decay_ratio <= 1
+    coeff = 0.5 * (1.0 + math.cos(math.pi * decay_ratio))
+    return min_lr + coeff * (max_lr - min_lr)
+
+
+optimizer = torch.optim.AdamW(model.parameters(), lr=max_lr)
+
+for step in range(50):
     t0 = time.time()
     
     x, y = train_loader.next_batch()
@@ -260,9 +282,14 @@ for i in range(50):
         logits, loss = model(x, y)
     optimizer.zero_grad()
     loss.backward()
+    norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  
+    lr = get_lr(step)
+    for param_group in optimizer.param_groups:
+        param_group["lr"] = lr
+    optimizer.param_groups[0]["lr"] = lr
     optimizer.step()
     t1 = time.time()
-    print(f"step {i}: loss {loss.item():.4f} , dt: {t1 - t0:.2f}s")
+    print(f"step {step}: loss {loss.item():.4f} , ,norm: {norm.item():.4f}, dt: {t1 - t0:.2f}s")
     
 import sys;sys.exit(0)
 
@@ -294,7 +321,7 @@ while x.size(1) < max_new_tokens:
         # append to the sequence
         x = torch.cat((x, xcol), dim=1)
 
-for i in range(n_return_sequences):
-    tokens = x[i, :max_new_tokens].tolist()
+for step in range(n_return_sequences):
+    tokens = x[step, :max_new_tokens].tolist()
     decoded = enc.decode(tokens)
     print(decoded)
