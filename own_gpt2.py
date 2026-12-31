@@ -269,12 +269,19 @@ class DataLoaderLite:
         return x, y
 
 
-B, T = 2, 1024
+total_batch_size = 524288  # tokens per optimizer step
+B = 2  # sequences per microbatch to limit peak MPS memory
+T = 1024  # sequence length
+assert total_batch_size % (B * T) == 0, "make sure total_batch_size is divisible by B * T"
+grad_accum_steps = total_batch_size // (B * T)
+print (f"total desired batch size: {total_batch_size}")
+print (f"> calculated gradient accumulation steps: {grad_accum_steps}")
 train_loader = DataLoaderLite(B, T)
 
 torch.set_float32_matmul_precision('high')
 model = GPT(GPTConfig(vocab_size=50304))
-model.to("mps")  # move to GPU macbook m5
+device = "mps" if torch.backends.mps.is_available() else "cpu"
+model.to(device)  # move to GPU macbook m5
 
 
 max_lr = 3e-4
@@ -295,33 +302,37 @@ def get_lr(step):
     return min_lr + coeff * (max_lr - min_lr)
 
 
-optimizer = model.configure_optimizers(weight_decay=0.1, learning_rate=max_lr, device_type="mps")
 
-for step in range(50):
+optimizer = model.configure_optimizers(weight_decay=0.1, learning_rate=max_lr, device_type=device)
+
+for step in range(max_steps):
     t0 = time.time()
-    
-    x, y = train_loader.next_batch()
-    x,y = x.to("mps"), y.to("mps")  # move to GPU macbook m5
-    with torch.autocast("mps", dtype=torch.bfloat16):
-        logits, loss = model(x, y)
     optimizer.zero_grad()
-    loss.backward()
+    loss_accum = 0
+    for _ in range(grad_accum_steps):
+        x, y = train_loader.next_batch()
+        x, y = x.to(device), y.to(device)
+        with torch.autocast(device, dtype=torch.bfloat16):
+            logits, loss = model(x, y)
+        del logits
+        loss = loss / grad_accum_steps
+        loss_accum += loss.detach()
+        loss.backward()
     norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)  
     lr = get_lr(step)
     for param_group in optimizer.param_groups:
         param_group["lr"] = lr
-    optimizer.param_groups[0]["lr"] = lr
     optimizer.step()
     t1 = time.time()
-    print(f"step {step}: loss {loss.item():.4f} , ,norm: {norm.item():.4f}, dt: {t1 - t0:.2f}s")
+    print(f"step {step}: loss {loss_accum.item():.4f}  ,norm: {norm.item():.4f}, dt: {t1 - t0:.2f}s")
     
 import sys;sys.exit(0)
 
 enc = tiktoken.get_encoding("gpt2")
 tokens = enc.encode("The quick brown fox jumps over the lazy dog")
-tokens = torch.tensor(tokens, dtype=torch.long, device="mps")  # add batch dimension
+tokens = torch.tensor(tokens, dtype=torch.long, device=device)  # add batch dimension
 tokens = tokens.unsqueeze(0).repeat(n_return_sequences, 1)  # shape (1, T)
-x = tokens.to("mps")
+x = tokens.to(device)
 
 # where B = 5, T = 8
 # set the seed to 42
